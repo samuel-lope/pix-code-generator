@@ -244,7 +244,7 @@
                 if (formData.get('description')) { payload.description = formData.get('description'); }
 
                 try {
-                    const response = await fetch('https://api.sl.app.br/v2/pix', {
+                    const response = await fetch('https://api.samuellopes.com.br/v2/pix', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload),
@@ -265,11 +265,12 @@
                         const recipientName = document.getElementById('merchantName').value;
                         const pixKey = document.getElementById('pixKey').value;
 
-                        // Preenche o template com os dados
+                        // Preenche o template com os dados (com escape de HTML)
+                        const escapeHtml = (v) => String(v).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
                         const finalPrintContent = printPageTemplate
-                            .replace('{{QR_CODE_SRC}}', qrCodeSrc)
-                            .replace('{{RECIPIENT_NAME}}', recipientName)
-                            .replace('{{PIX_KEY}}', 'Chave PIX: ' + pixKey);
+                            .replace('{{QR_CODE_SRC}}', escapeHtml(qrCodeSrc))
+                            .replace('{{RECIPIENT_NAME}}', escapeHtml(recipientName))
+                            .replace('{{PIX_KEY}}', escapeHtml('Chave PIX: ' + pixKey));
                         
                         // Abre a nova janela e escreve o conteúdo final
                         const printWindow = window.open('', '_blank');

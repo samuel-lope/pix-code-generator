@@ -1,8 +1,15 @@
 /**
  * Cloudflare Worker – Geração de PIX + QR Code SVG Base64 de Alta Qualidade
  * Samuel Lopes 19-06-2025 IG:@samuellopes X:@samlopes
- * version: 0.0.2 - beta
+ * version: 1.0.0
+ * Biblioteca QR: qrcode-generator 1.4.4 (vendorizada, ver seção abaixo)
  */
+
+class ValidationError extends Error {}
+
+function jsonResponse(status, obj, extraHeaders = {}) {
+  return new Response(JSON.stringify(obj), { status, headers: { ...corsHeaders(), ...extraHeaders } });
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -10,53 +17,82 @@ export default {
 
     const { pathname } = new URL(request.url);
 
-    if (pathname === '/v2/pix' && request.method === 'POST') {
-      try {
-        const data = await request.json();
+    if (pathname !== '/v2/pix') {
+      return jsonResponse(404, { error: 'Endpoint não encontrado.' });
+    }
+    if (request.method !== 'POST') {
+      return jsonResponse(405, { error: 'Método não permitido.' }, { 'Allow': 'POST, OPTIONS' });
+    }
 
-        const requiredFields = ['pixKey', 'merchantName', 'merchantCity'];
-        for (const field of requiredFields) {
-          if (!data[field]) {
-            return new Response(JSON.stringify({
-              error: `O campo '${field}' é obrigatório.`
-            }), { status: 400, headers: corsHeaders() });
-          }
-        }
+    // S-E: limites de entrada
+    const contentLength = request.headers.get('Content-Length');
+    if (contentLength !== null && Number(contentLength) > 4096) {
+      return jsonResponse(413, { error: 'Corpo da requisição excede o limite de 4 KB.' });
+    }
+    const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return jsonResponse(415, { error: 'Content-Type deve ser application/json.' });
+    }
 
-        const pixPayload = generatePixPayload(data);
-
-        // --- Geração do QR Code SVG com qualidade ajustável ---
-        const level = (data.qrECL === 'H') ? 'H' : 'Q';
-        const cellSize = data.qrCellSize || 4;
-        const margin = data.qrMargin || 4;
-
-        const qr = qrcode(0, level);
-        qr.addData(pixPayload);
-        qr.make();
-        const svg = qr.createSvgTag({ cellSize: cellSize, margin: margin });
-        const base64Svg = `data:image/svg+xml;base64,${typeof Buffer !== 'undefined'
-          ? Buffer.from(svg, 'utf-8').toString('base64')
-          : btoa(String.fromCharCode(...new Uint8Array(new TextEncoder().encode(svg))))}`;
-
-        return new Response(JSON.stringify({
-          pixCopiaECola: pixPayload,
-          svgQrCode: base64Svg
-        }), { status: 200, headers: corsHeaders() });
-
-      } catch (error) {
-        if (error instanceof SyntaxError) {
-          return new Response(JSON.stringify({ error: 'Corpo da requisição não é um JSON válido.' }), { status: 400, headers: corsHeaders() });
-        }
-        console.error('Erro interno:', error.stack);
-        return new Response(JSON.stringify({ error: `Erro interno: ${error.message}` }), { status: 500, headers: corsHeaders() });
+    // S-F: rate limiting nativo (binding opcional; sem binding, segue sem limitar)
+    if (env && env.PIX_RATE_LIMITER) {
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const { success } = await env.PIX_RATE_LIMITER.limit({ key: ip });
+      if (!success) {
+        return jsonResponse(429, { error: 'Muitas requisições. Tente novamente em instantes.' });
       }
     }
 
-    return new Response(JSON.stringify({ error: 'Endpoint não encontrado.' }), { status: 404, headers: corsHeaders() });
+    try {
+      const rawBody = await request.text();
+      if (new TextEncoder().encode(rawBody).length > 4096) {
+        return jsonResponse(413, { error: 'Corpo da requisição excede o limite de 4 KB.' });
+      }
+      let data;
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse(400, { error: 'Corpo da requisição não é um JSON válido.' });
+      }
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+        return jsonResponse(400, { error: 'Corpo da requisição deve ser um objeto JSON.' });
+      }
+
+      const requiredFields = ['pixKey', 'merchantName', 'merchantCity'];
+      for (const field of requiredFields) {
+        if (typeof data[field] !== 'string' || data[field].trim() === '') {
+          return jsonResponse(400, { error: `O campo '${field}' é obrigatório e deve ser uma string não vazia.` });
+        }
+      }
+
+      const { level, cellSize, margin } = validateQrParams(data);
+      const pixPayload = generatePixPayload(data);
+
+      const qr = qrcode(0, level);
+      qr.addData(pixPayload);
+      qr.make();
+      const svg = qr.createSvgTag({ cellSize, margin });
+      const base64Svg = `data:image/svg+xml;base64,${base64EncodeUnicode(svg)}`;
+
+      return jsonResponse(200, { pixCopiaECola: pixPayload, svgQrCode: base64Svg });
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        return jsonResponse(400, { error: error.message });
+      }
+      console.error('Erro interno:', error && error.stack);
+      return jsonResponse(500, { error: 'Erro interno.' });
+    }
   }
 };
 
-// --- Suporte a CORS ---
+// --- Suporte a CORS / headers de segurança ---
+function securityHeaders() {
+  return {
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store'
+  };
+}
+
 function handleOptions(request) {
   const headers = request.headers;
   if (
@@ -69,10 +105,11 @@ function handleOptions(request) {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
+        ...securityHeaders()
       }
     });
   } else {
-    return new Response(null, { headers: { "Allow": "POST, OPTIONS" } });
+    return new Response(null, { headers: { "Allow": "POST, OPTIONS", ...securityHeaders() } });
   }
 }
 
@@ -81,12 +118,33 @@ function corsHeaders() {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
-    'Content-Type': 'application/json'
+    'Content-Type': 'application/json',
+    ...securityHeaders()
   };
+}
+
+// --- Validação de parâmetros do QR (B-G) ---
+function validateQrParams(data) {
+  const level = data.qrECL === undefined || data.qrECL === null ? 'Q' : data.qrECL;
+  if (typeof level !== 'string' || !['L', 'M', 'Q', 'H'].includes(level)) {
+    throw new ValidationError("O campo 'qrECL' deve ser um de: L, M, Q, H.");
+  }
+  const cellSize = data.qrCellSize === undefined || data.qrCellSize === null ? 4 : data.qrCellSize;
+  if (!Number.isInteger(cellSize) || cellSize < 1 || cellSize > 40) {
+    throw new ValidationError("O campo 'qrCellSize' deve ser um inteiro entre 1 e 40.");
+  }
+  const margin = data.qrMargin === undefined || data.qrMargin === null ? 4 : data.qrMargin;
+  if (!Number.isInteger(margin) || margin < 0 || margin > 16) {
+    throw new ValidationError("O campo 'qrMargin' deve ser um inteiro entre 0 e 16.");
+  }
+  return { level, cellSize, margin };
 }
 
 // --- Funções PIX Copia e Cola ---
 function formatField(id, value) {
+  if (value.length > 99) {
+    throw new ValidationError(`O campo '${id}' excede o tamanho máximo de 99 caracteres.`);
+  }
   const length = value.length.toString().padStart(2, '0');
   return `${id}${length}${value}`;
 }
@@ -108,32 +166,138 @@ function calculateCRC16(payload) {
   return ('0000' + (crc & 0xFFFF).toString(16).toUpperCase()).slice(-4);
 }
 
-function generatePixPayload(data) {
-  const { pixKey, description, merchantName, merchantCity, txid = '***', amount } = data;
+// B-A: normalização BCB de nome/cidade (sem diacríticos, maiúsculas, [A-Z0-9 ])
+function normalizeBcbText(value, maxLength, fieldLabel) {
+  const normalized = value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9 ]/g, ' ')
+    .replace(/ +/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+  if (!normalized) {
+    throw new ValidationError(`O campo '${fieldLabel}' ficou vazio após a normalização.`);
+  }
+  return normalized;
+}
 
-  if (merchantName.length > 25) throw new Error("O nome do comerciante (merchantName) não pode exceder 25 caracteres.");
-  if (merchantCity.length > 15) throw new Error("A cidade do comerciante (merchantCity) não pode exceder 15 caracteres.");
-  if (txid && txid !== '***' && !/^[a-zA-Z0-9]{1,25}$/.test(txid)) throw new Error("O txid deve conter apenas letras e números e ter no máximo 25 caracteres.");
-  if (description) {
-    const maxDescLength = 99 - 4 - 14 - (4 + pixKey.length) - 4;
-    if (description.length > maxDescLength) {
-      throw new Error(`A descrição é muito longa para a chave PIX fornecida. Máximo de ${maxDescLength} caracteres.`);
+function validateCpf(digits) {
+  if (/^(\d)\1{10}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += Number(digits[i]) * (10 - i);
+  let dv = (sum * 10) % 11; if (dv === 10) dv = 0;
+  if (dv !== Number(digits[9])) return false;
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += Number(digits[i]) * (11 - i);
+  dv = (sum * 10) % 11; if (dv === 10) dv = 0;
+  return dv === Number(digits[10]);
+}
+
+function validateCnpj(digits) {
+  if (/^(\d)\1{13}$/.test(digits)) return false;
+  const calc = (len) => {
+    let sum = 0, weight = len - 7;
+    for (let i = 0; i < len; i++) { sum += Number(digits[i]) * weight; weight = weight === 2 ? 9 : weight - 1; }
+    const dv = sum % 11;
+    return dv < 2 ? 0 : 11 - dv;
+  };
+  return calc(12) === Number(digits[12]) && calc(13) === Number(digits[13]);
+}
+
+// B-C: validação da chave PIX (regra mínima + formato quando detectável)
+function validatePixKey(pixKey) {
+  if (typeof pixKey !== 'string' || pixKey.length === 0) {
+    throw new ValidationError("O campo 'pixKey' é obrigatório e deve ser uma string.");
+  }
+  if (/\s/.test(pixKey) || !/^[\x21-\x7E]+$/.test(pixKey)) {
+    throw new ValidationError("O campo 'pixKey' deve conter apenas caracteres ASCII visíveis, sem espaços.");
+  }
+  if (pixKey.length > 77) {
+    throw new ValidationError("O campo 'pixKey' não pode exceder 77 caracteres.");
+  }
+  if (pixKey.includes('@')) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(pixKey)) {
+      throw new ValidationError("O campo 'pixKey' parece um e-mail, mas o formato é inválido.");
     }
+  } else if (pixKey.startsWith('+')) {
+    if (!/^\+55\d{10,11}$/.test(pixKey)) {
+      throw new ValidationError("O campo 'pixKey' parece um telefone, mas deve estar no formato +55 seguido de DDD e número.");
+    }
+  } else if (/^\d{11}$/.test(pixKey)) {
+    if (!validateCpf(pixKey)) {
+      throw new ValidationError("O campo 'pixKey' parece um CPF, mas os dígitos verificadores são inválidos.");
+    }
+  } else if (/^\d{14}$/.test(pixKey)) {
+    if (!validateCnpj(pixKey)) {
+      throw new ValidationError("O campo 'pixKey' parece um CNPJ, mas os dígitos verificadores são inválidos.");
+    }
+  } else if (/^[0-9a-fA-F-]{32,36}$/.test(pixKey) && pixKey.includes('-')) {
+    if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(pixKey)) {
+      throw new ValidationError("O campo 'pixKey' parece uma chave aleatória (UUID), mas o formato é inválido.");
+    }
+  }
+  return pixKey;
+}
+
+// B-B: validação/normalização de amount (vírgula brasileira aceita e normalizada)
+function normalizeAmount(amount) {
+  if (amount === undefined || amount === null || amount === '') return '';
+  if (typeof amount !== 'string' && typeof amount !== 'number') {
+    throw new ValidationError("O campo 'amount' deve ser uma string ou número.");
+  }
+  let text = String(amount).trim();
+  if (text.includes(',') && !text.includes('.')) text = text.replace(',', '.');
+  if (!/^\d{1,13}(\.\d{1,2})?$/.test(text)) {
+    throw new ValidationError("O campo 'amount' deve ser um valor positivo no formato 0.00 (ex.: '10.50' ou '10,50').");
+  }
+  const value = Number(text);
+  if (!(value > 0) || value > 999999999.99) {
+    throw new ValidationError("O campo 'amount' deve ser maior que zero e no máximo 999999999.99.");
+  }
+  return formatField('54', value.toFixed(2));
+}
+
+function generatePixPayload(data) {
+  const { description, amount } = data;
+
+  // B-F: tipos de todos os campos
+  const pixKey = validatePixKey(data.pixKey);
+  if (typeof data.merchantName !== 'string') throw new ValidationError("O campo 'merchantName' deve ser uma string.");
+  if (typeof data.merchantCity !== 'string') throw new ValidationError("O campo 'merchantCity' deve ser uma string.");
+  const merchantName = normalizeBcbText(data.merchantName, 25, 'merchantName');
+  const merchantCity = normalizeBcbText(data.merchantCity, 15, 'merchantCity');
+
+  let txid = data.txid;
+  if (txid === undefined || txid === null || txid === '') txid = '***';
+  if (typeof txid !== 'string') throw new ValidationError("O campo 'txid' deve ser uma string.");
+  if (txid !== '***' && !/^[a-zA-Z0-9]{1,25}$/.test(txid)) {
+    throw new ValidationError("O txid deve conter apenas letras e números e ter no máximo 25 caracteres.");
+  }
+
+  let desc = '';
+  if (description !== undefined && description !== null && description !== '') {
+    if (typeof description !== 'string') throw new ValidationError("O campo 'description' deve ser uma string.");
+    if (!/^[\x20-\x7E]+$/.test(description)) {
+      throw new ValidationError("O campo 'description' deve conter apenas caracteres ASCII visíveis.");
+    }
+    desc = formatField('02', description);
   }
 
   const gui = formatField('00', 'br.gov.bcb.pix');
   const key = formatField('01', pixKey);
-  const desc = description ? formatField('02', description) : '';
   const merchantAccountInfo = formatField('26', `${gui}${key}${desc}`);
   const merchantCategoryCode = formatField('52', '0000');
   const transactionCurrency = formatField('53', '986');
-  const formattedAmount = amount ? formatField('54', parseFloat(amount).toFixed(2)) : '';
+  const formattedAmount = normalizeAmount(amount);
   const countryCode = formatField('58', 'BR');
   const merchantNameFormatted = formatField('59', merchantName);
   const merchantCityFormatted = formatField('60', merchantCity);
   const additionalDataField = formatField('62', formatField('05', txid));
+  // B-E / D7: campo 01 — 11 = estático reutilizável; 12 = uso único (txid específico)
+  const pointOfInitiation = formatField('01', txid !== '***' ? '12' : '11');
 
-  let payload = `${formatField('00','01')}${merchantAccountInfo}${merchantCategoryCode}${transactionCurrency}${formattedAmount}${countryCode}${merchantNameFormatted}${merchantCityFormatted}${additionalDataField}`;
+  let payload = `${formatField('00','01')}${pointOfInitiation}${merchantAccountInfo}${merchantCategoryCode}${transactionCurrency}${formattedAmount}${countryCode}${merchantNameFormatted}${merchantCityFormatted}${additionalDataField}`;
 
   const payloadWithCrcId = `${payload}6304`;
   const crc = calculateCRC16(payloadWithCrcId);
