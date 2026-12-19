@@ -1,0 +1,19 @@
+{
+  "name": "pix-code-generator",
+  "version": "1.0.0",
+  "description": "Cloudflare Worker que gera PIX copia e cola (BR Code/EMV) e QR Code SVG",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
